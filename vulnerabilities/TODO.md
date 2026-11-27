@@ -309,6 +309,39 @@ Each generation is scanned through its profile link and dated with that link's o
 mtime (`stat -c %Y` on a symlink does not follow it), recorded under `--as-target`
 so all generations of one machine share a timeline.
 
+**The NVD cache** — vulnix keeps the parsed feed in a ZODB file, `~/.cache/vulnix/Data.fs`,
+and `relevant_archives()` only re-fetches the yearly archives when the cache has never been
+built. A fresh cache means six archives (~150 MB compressed) in one transaction, which is
+exactly where a small host fails:
+
+- every request is capped at `timeout=10` (`vulnix/nvd.py`), and a 50 MB archive at 1.6 MB/s
+  needs ~30 s, so the first download raises `Read timed out`, the transaction aborts and
+  nothing is written — `Data.fs` stays at 166 bytes;
+- parsing all six archives at once peaks at ~700 MB, more than a 1 GB board has.
+
+A cache that already exists is worth copying instead of rebuilding: afterwards only the
+4.5 MB `modified` feed is fetched, which fits inside the timeout. systemd sets `HOME` from
+the `User=` passwd entry, so the service's cache is `/var/lib/smarthome/.cache/vulnix`.
+
+```bash
+scp ~/.cache/vulnix/Data.fs host:/tmp/Data.fs
+sudo cp /tmp/Data.fs /var/lib/smarthome/.cache/vulnix/Data.fs
+sudo chown smarthome:smarthome /var/lib/smarthome/.cache/vulnix/Data.fs
+```
+
+The pickles are stable across vulnix releases: releases change methods, never the
+attributes stored on `Vulnerability`, `Meta` or the CPE nodes, so a cache built by one
+version loads in another. ZODB prints `Ignoring index for ... Data.fs` and rebuilds the
+index; that is expected, not an error.
+
+**Remote-built hosts** — `nixos-rebuild --target-host` copies the derivation with the
+system closure, so `nix derivation show /run/current-system` works on the target with no
+extra step. If a host still reports `No derivation found for target`, the `.drv` is absent
+or unregistered: `nix copy --to ssh://host <system>.drv` registers it, and `nix-store -r
+<drv>` does the same for a derivation already sitting in the store, without rebuilding,
+because its outputs are already valid. `nix why-depends` accepts `.drv` roots without
+registration at all.
+
 **Verification checklist**
 - Coverage query: `len(t) > 1` for most nodes in `get_tree_subtree_timelines(conn, scan_id)`.
 - Known movers to eyeball: `ruby` (HIGH → CRITICAL → HIGH), `pipewire` (1.6.3 → 1.6.9 → 9.99.0), `cups` (HIGH 2.4.16 → MEDIUM 2.4.19), `wai-extra` (oscillating CRITICAL/LOW), `webkitgtk` (one bar across the 2.54.1/2.54.2 abi=4.1/abi=6.0 rebuilds).
