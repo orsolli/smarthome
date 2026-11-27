@@ -16,6 +16,10 @@ from interfaces import (
 )
 
 
+class DerivationResolutionError(Exception):
+    """Raised when the store knows a deriver but its .drv is not in the store."""
+
+
 class RealDerivationSource(DerivationSourceInterface):
     """Uses `nix derivation show` to resolve target to derivation.
 
@@ -23,15 +27,42 @@ class RealDerivationSource(DerivationSourceInterface):
     """
 
     def show_derivation(self, target: str) -> dict[str, dict[str, Any]]:
+        # `nix derivation show` is a nix-command subcommand, so ask for the
+        # feature explicitly instead of relying on the host's /etc/nix/nix.conf.
         result = subprocess.run(
-            ["nix", "derivation", "show", target],
+            [
+                "nix",
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "derivation",
+                "show",
+                target,
+            ],
             capture_output=True,
             text=True,
             check=False,
         )
-        if result.returncode != 0:
+        if result.returncode == 0:
+            return json.loads(result.stdout)["derivations"]
+
+        # `nix derivation show` has to read the .drv file. The store database can
+        # still name the deriver of a system copied from a build host, so ask the
+        # database and report exactly what is missing.
+        result = subprocess.run(
+            ["nix-store", "-q", "--deriver", target],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        drv_path = result.stdout.strip()
+        if result.returncode != 0 or drv_path in ("", "unknown-deriver"):
             return {}
-        return json.loads(result.stdout)["derivations"]
+        if not os.path.exists(drv_path):
+            raise DerivationResolutionError(
+                f"{target} has no derivation in the store. "
+                f"Copy it from the build host: nix copy --to ssh://<host> {drv_path}"
+            )
+        return {os.path.basename(drv_path): {"drv_path": drv_path, "output_path": target}}
 
 
 class RealVulnerabilityScanner(VulnerabilityScannerInterface):
@@ -66,7 +97,14 @@ class RealDependencyMapper(DependencyMapperInterface):
         if not target_derivation.startswith("/"):
             target_derivation = f"/nix/store/{target_derivation}"
         result = subprocess.run(
-            ["nix", "why-depends", system_derivation, target_derivation],
+            [
+                "nix",
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "why-depends",
+                system_derivation,
+                target_derivation,
+            ],
             capture_output=True,
             text=True,
             check=False,

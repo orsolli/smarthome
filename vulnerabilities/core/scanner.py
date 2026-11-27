@@ -30,6 +30,7 @@ from mock.mock_why_depends import MockDependencyMapper
 from core.normalizer import TreeNormalizerImpl
 from core.identity import version_from_drv, compressed_lineages
 from core.real_scanner import (
+    DerivationResolutionError,
     RealDerivationSource,
     RealVulnerabilityScanner,
     RealDependencyMapper,
@@ -256,7 +257,10 @@ class ScanPipeline:
         """
         identity = label or target
         # Step 1: Resolve derivation
-        derivations = self.derivation_source.show_derivation(target)
+        try:
+            derivations = self.derivation_source.show_derivation(target)
+        except DerivationResolutionError as exc:
+            return {"error": str(exc), "target": target}
         system_derivation = next(iter(derivations), None)
         if not system_derivation:
             return {"error": "No derivation found for target", "target": target}

@@ -334,13 +334,15 @@ attributes stored on `Vulnerability`, `Meta` or the CPE nodes, so a cache built 
 version loads in another. ZODB prints `Ignoring index for ... Data.fs` and rebuilds the
 index; that is expected, not an error.
 
-**Remote-built hosts** — `nixos-rebuild --target-host` copies the derivation with the
-system closure, so `nix derivation show /run/current-system` works on the target with no
-extra step. If a host still reports `No derivation found for target`, the `.drv` is absent
-or unregistered: `nix copy --to ssh://host <system>.drv` registers it, and `nix-store -r
-<drv>` does the same for a derivation already sitting in the store, without rebuilding,
-because its outputs are already valid. `nix why-depends` accepts `.drv` roots without
-registration at all.
+**Remote-built hosts** — `nixos-rebuild --target-host` copies the system outputs and their
+closure, but *not* the top-level `.drv`. The target still records the deriver in its store
+database, so `nix-store -q --deriver /run/current-system` answers while `nix derivation show
+/run/current-system` fails with "does not have a known deriver". Copy the derivation once:
+`nix copy --to ssh://host <system>.drv`. It survives garbage collection afterwards (GC keeps
+derivations whose outputs are still valid — generations from months ago still have theirs).
+The scanner falls back to `nix-store -q --deriver` when `nix derivation show` fails, but vulnix
+needs the `.drv` file on disk, so the copy is still required. In that case the scan reports the
+drv path and the `nix copy` command instead of a bare "No derivation found for target".
 
 **Verification checklist**
 - Coverage query: `len(t) > 1` for most nodes in `get_tree_subtree_timelines(conn, scan_id)`.
