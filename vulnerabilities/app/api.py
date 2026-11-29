@@ -15,14 +15,21 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from app.chart import mini_bar_html
-from app.templates import base_html, node_dom_id, sidebar_html, tree_html, window_url
+from app.templates import (
+    base_html,
+    node_dom_id,
+    peers_html,
+    sidebar_html,
+    tree_html,
+    window_url,
+)
 from core import database, timeseries
 from core.severity import severity_rank
 
 
 def _get_db():
     """A connection to the database this app is configured to use."""
-    return database.init_db()
+    return database.open_read_only()
 
 
 def index_endpoint():
@@ -45,7 +52,11 @@ def index_endpoint():
             "to fill the database.</p>"
         )
 
-    return base_html("Vulnerability Scanner", sidebar_html(targets), main)
+    return base_html(
+        "Vulnerability Scanner",
+        sidebar_html(targets) + peers_html(),
+        main,
+    )
 
 
 MAX_VISIBLE_CHILDREN = 50

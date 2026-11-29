@@ -98,6 +98,12 @@ def base_html(title: str, sidebar: str = "", main: str = "") -> str:
         .target-item a {{ color: #58a6ff; text-decoration: none; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }}
         .target-item:hover {{ background: #21262d; }}
         .target-meta {{ margin-left: auto; font-size: 0.7rem; color: #8b949e; white-space: nowrap; }}
+        details.host {{ margin: 6px 0; background: #1c2128; border-radius: 4px; }}
+        details.host summary {{ padding: 6px 8px; font-size: 0.85rem; color: #58a6ff; cursor: pointer; }}
+        details.host[open] summary {{ border-bottom: 1px solid #30363d; }}
+        details.host .target-list {{ padding: 4px 8px; }}
+        .peer-form {{ display: flex; gap: 6px; margin: 8px 0; }}
+        .peer-input {{ flex: 1; background: #21262d; border: 1px solid #30363d; border-radius: 4px; padding: 6px 8px; color: #c9d1d9; font-size: 0.8rem; }}
         .window-chips {{ display: flex; gap: 6px; margin: 10px 0; flex-wrap: wrap; }}
         .chip {{ font-size: 0.75rem; color: #8b949e; background: #21262d; border: 1px solid #30363d; border-radius: 4px; padding: 4px 8px; text-decoration: none; }}
         .chip:hover {{ color: #c9d1d9; }}
@@ -148,20 +154,22 @@ def sidebar_html(
     Returns:
         Sidebar HTML string.
     """
-    html = "<h1>Vulnerability Scanner</h1>\n<h2>Targets</h2>\n<div class=\"target-list\">\n"
+    html = "<h1>Vulnerability Scanner</h1>\n<h2>Hosts</h2>\n"
+    html += '<details class="host" data-local="true" open>\n  <summary>This host</summary>\n'
+    html += '  <div class="target-list">\n'
     if targets:
         for target in targets:
             worst = target["worst_severity"]
             html += (
-                f'  <div class="target-item">\n'
-                f'    <span class="severity-dot sev-{worst}"></span>\n'
-                f'    <a href="/scan/{target["latest_scan_id"]}">{target["target"]}</a>\n'
-                f'    <span class="target-meta">{target["scan_count"]}{" scan" if target["scan_count"] == 1 else " scans"} · {_short_date(target["last_scan"])}</span>\n'
-                f'  </div>\n'
+                f'    <div class="target-item">\n'
+                f'      <span class="severity-dot sev-{worst}"></span>\n'
+                f'      <a href="/scan/{target["latest_scan_id"]}">{target["target"]}</a>\n'
+                f'      <span class="target-meta">{target["scan_count"]}{" scan" if target["scan_count"] == 1 else " scans"} · {_short_date(target["last_scan"])}</span>\n'
+                f'    </div>\n'
             )
     else:
-        html += '  <div class="target-item">No scans yet</div>\n'
-    html += "</div>\n"
+        html += '    <div class="target-item">No scans yet</div>\n'
+    html += "  </div>\n</details>\n"
 
     if scan:
         scan_id = scan["id"]
@@ -196,6 +204,140 @@ def sidebar_html(
 </div>
 """
     return html
+
+
+def peers_html() -> str:
+    """Peers box for the home page: type a host, get its targets in an accordion.
+
+    The peer list lives in localStorage, so adding a machine needs no rebuild and
+    no Nix config. The browser, not this server, fetches from the peer, which is
+    why federation stays read-only by construction: the aggregator process never
+    touches another host's database. Each accordion remembers whether it was open.
+
+    Returns:
+        HTML for the form and the script that fills it.
+    """
+    return """<h2>Peers</h2>
+<form class="peer-form" id="peer-form">
+    <input class="peer-input" id="peer-input" type="text" autocomplete="off"
+           placeholder="peer host, e.g. peer-one">
+    <button class="chip" type="submit">Add</button>
+</form>
+<div id="peer-list"></div>
+<script>
+const PEERS_KEY = "vuln-peers";
+const OPEN_KEY = "vuln-peers-open";
+
+function readJson(key) {
+    try { return JSON.parse(localStorage.getItem(key) || "[]"); }
+    catch (e) { return []; }
+}
+
+function peerOrigin(raw) {
+    const value = raw.trim();
+    if (!value) return null;
+    if (value.startsWith("http://") || value.startsWith("https://")) {
+        return value.replace(/\\/+$/, "");
+    }
+    // A peer that already carries a colon keeps that port; a bare host name
+    // means the peer serves on the port this page came from.
+    if (value.indexOf(":") >= 0) {
+        return location.protocol + "//" + value;
+    }
+    return location.protocol + "//" + value + (location.port ? ":" + location.port : "");
+}
+
+function shortName(origin) {
+    return origin.replace(/^https?:\\/\\//, "");
+}
+
+function restoreState(details, origin) {
+    details.open = readJson(OPEN_KEY).indexOf(origin) >= 0;
+}
+
+function rememberState(details, origin) {
+    details.addEventListener("toggle", function () {
+        const open = readJson(OPEN_KEY).filter(function (o) { return o !== origin; });
+        if (details.open) open.push(origin);
+        localStorage.setItem(OPEN_KEY, JSON.stringify(open));
+    });
+}
+
+function peerAccordion(origin) {
+    const details = document.createElement("details");
+    details.className = "host";
+    restoreState(details, origin);
+
+    const summary = document.createElement("summary");
+    summary.textContent = shortName(origin);
+    details.appendChild(summary);
+
+    const list = document.createElement("div");
+    list.className = "target-list";
+    list.textContent = "Loading…";
+    details.appendChild(list);
+
+    rememberState(details, origin);
+
+    fetch(origin + "/api/targets")
+        .then(function (response) {
+            if (!response.ok) throw new Error(response.status);
+            return response.json();
+        })
+        .then(function (targets) {
+            list.innerHTML = "";
+            if (!targets.length) {
+                list.textContent = "No scans yet";
+                return;
+            }
+            for (const target of targets) {
+                const row = document.createElement("div");
+                row.className = "target-item";
+                row.innerHTML =
+                    '<span class="severity-dot sev-' + target.worst_severity + '"></span>' +
+                    '<a href="' + origin + '/scan/' + target.latest_scan_id + '">' + target.target + '</a>' +
+                    '<span class="target-meta">' + target.scan_count +
+                    (target.scan_count == 1 ? " scan" : " scans") +
+                    " · " + (target.last_scan || "").slice(0, 10) + '</span>';
+                list.appendChild(row);
+            }
+        })
+        .catch(function () { list.textContent = "Unreachable"; });
+
+    return details;
+}
+
+function renderPeers() {
+    const local = document.querySelector('details[data-local]');
+    if (local) {
+        // The browser knows which host this page came from, so the local
+        // accordion is labelled the same way a peer is.
+        restoreState(local, location.origin);
+        rememberState(local, location.origin);
+        local.querySelector("summary").textContent = location.host;
+    }
+
+    const list = document.getElementById("peer-list");
+    list.innerHTML = "";
+    for (const origin of readJson(PEERS_KEY)) {
+        list.appendChild(peerAccordion(origin));
+    }
+}
+
+document.getElementById("peer-form").addEventListener("submit", function (event) {
+    event.preventDefault();
+    const input = document.getElementById("peer-input");
+    const origin = peerOrigin(input.value);
+    if (!origin) return;
+    const peers = readJson(PEERS_KEY);
+    if (peers.indexOf(origin) < 0) peers.push(origin);
+    localStorage.setItem(PEERS_KEY, JSON.stringify(peers));
+    input.value = "";
+    renderPeers();
+});
+
+renderPeers();
+</script>"""
 
 
 def tree_html(scan_id: int, days: int | None = None) -> str:

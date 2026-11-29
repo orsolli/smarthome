@@ -26,6 +26,19 @@ in
         default = "127.0.0.1:8000";
         description = "Bind address for the web server.";
       };
+
+      federationOrigins = mkOption {
+        type = types.listOf types.str;
+        default = [];
+        description = ''
+          Origins whose pages may read this host's endpoints, e.g.
+          ["http://aggregator:8001", "http://localhost:8001"]. The match is exact:
+          scheme, host and port must all appear as the browser sends them, so every
+          spelling a peer page is reached by has to be listed. Without them a peer's
+          web UI is refused by the browser; an empty list means the page is only read
+          on this host.
+        '';
+      };
     };
   };
 
@@ -44,6 +57,9 @@ in
       environment = {
         DATABASE_PATH = cfg.vulnerabilities.databasePath;
         BIND_ADDRESS = cfg.vulnerabilities.bindAddress;
+        # Joined by hand: systemd's environment block takes strings, and a
+        # list would be rendered as a Nix list literal.
+        FEDERATION_ORIGINS = lib.concatStringsSep "," cfg.vulnerabilities.federationOrigins;
       };
     };
 

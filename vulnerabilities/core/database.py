@@ -119,6 +119,35 @@ def init_db(db_path: str | None = None) -> sqlite3.Connection:
     return conn
 
 
+def open_read_only(db_path: str | None = None) -> sqlite3.Connection:
+    """Open the results database so nothing can be written to it.
+
+    `init_db` opens read-write and runs the schema and migration statements; the
+    web layer needs neither. A connection that cannot write makes "the web UI only
+    reads" a guarantee rather than a convention: an INSERT raises
+    sqlite3.OperationalError and nothing on disk is touched.
+
+    A host that has never scanned has no database file. Then the queries see an
+    empty in-memory schema instead of failing, so the page says "No scans yet".
+    Migration is the scan service's job, so a read-only connection expects an
+    already migrated database.
+
+    Args:
+        db_path: Path to the SQLite file; defaults to default_db_path().
+
+    Returns:
+        A read-only sqlite3.Connection with rows as sqlite3.Row.
+    """
+    path = db_path or default_db_path()
+    if os.path.exists(path):
+        conn = sqlite3.connect(f"{Path(path).as_uri()}?mode=ro", uri=True)
+    else:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(SCHEMA_SQL)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
 def insert_scan(
     conn: sqlite3.Connection,
     target: str,

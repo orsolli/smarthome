@@ -7,6 +7,7 @@ import unittest
 
 from core.database import (
     init_db,
+    open_read_only,
     insert_scan,
     insert_vulnerability_event,
     insert_dependency_node,
@@ -382,6 +383,51 @@ class TestTargetList(unittest.TestCase):
         conn.close()
         os.unlink(path)
 
+
+class TestReadOnlyConnection(unittest.TestCase):
+    def setUp(self):
+        self.db_fd, self.db_path = tempfile.mkstemp(suffix=".db")
+        os.close(self.db_fd)
+        conn = init_db(self.db_path)
+        scan_id = insert_scan(
+            conn, "/run/current-system", timestamp="2024-11-17T19:16:29"
+        )
+        insert_vulnerability_event(
+            conn, scan_id, "perl", "/nix/store/abcdefperl-5.34.drv", "CRITICAL"
+        )
+        conn.close()
+
+    def tearDown(self):
+        os.unlink(self.db_path)
+
+    def test_a_read_only_connection_can_read(self):
+        conn = open_read_only(self.db_path)
+        try:
+            targets = list_targets(conn)
+            self.assertEqual(targets[0]["target"], "/run/current-system")
+            self.assertEqual(targets[0]["scan_count"], 1)
+            self.assertEqual(targets[0]["worst_severity"], "CRITICAL")
+        finally:
+            conn.close()
+
+    def test_a_read_only_connection_refuses_to_write(self):
+        conn = open_read_only(self.db_path)
+        try:
+            with self.assertRaises(sqlite3.OperationalError) as raised:
+                conn.execute(
+                    "INSERT INTO scans (timestamp, target) VALUES ('2024-11-18T00:00:00', './result')"
+                )
+            self.assertIn("readonly", str(raised.exception))
+        finally:
+            conn.close()
+
+    def test_a_database_that_does_not_exist_reads_as_empty(self):
+        conn = open_read_only("/tmp/opencode/never-scanned.db")
+        try:
+            self.assertEqual(list_targets(conn), [])
+        finally:
+            conn.close()
+        self.assertFalse(os.path.exists("/tmp/opencode/never-scanned.db"))
 
 if __name__ == "__main__":
     import sys

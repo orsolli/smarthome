@@ -8,6 +8,7 @@ import argparse
 import json
 import os
 import sys
+from contextlib import closing
 from pathlib import Path
 
 from bottle import Bottle, request, response, run  # type: ignore
@@ -29,13 +30,34 @@ from app.api import (
 app = Bottle()
 
 
-def _json_response(data) -> str:
-    """Serialize a dict or list payload and mark it as JSON.
+def _federation_origins() -> list[str]:
+    """Origins whose pages may read this host's endpoints.
 
-    Bottle 0.13's JSON plugin only auto-serializes dict return values,
-    so list-returning endpoints must serialize explicitly.
+    FEDERATION_ORIGINS is a comma-separated list, e.g.
+    "http://aggregator:8001,http://aggregator:8000". Empty means no peer UI.
+    """
+    return [
+        origin.strip()
+        for origin in os.environ.get("FEDERATION_ORIGINS", "").split(",")
+        if origin.strip()
+    ]
+
+
+def _json_response(data) -> str:
+    """Serialize a payload, mark it JSON, and let a named peer's page read it.
+
+    Bottle 0.13's JSON plugin only auto-serializes dict return values, so
+    list-returning endpoints must serialize explicitly. The peer list is typed
+    into the browser, so a request from another host's page is cross-origin:
+    without Access-Control-Allow-Origin the browser refuses it. Only origins
+    named in FEDERATION_ORIGINS get the header, so a peer answers its aggregator
+    and nobody else.
     """
     response.content_type = "application/json"
+    origin = request.headers.get("Origin")
+    if origin and origin in _federation_origins():
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Vary"] = "Origin"
     return json.dumps(data)
 
 # Default database path (writable location)
@@ -91,7 +113,7 @@ def vulnerabilities_endpoint():
     until = request.params.get("until")
     package = request.params.get("package")
 
-    conn = database.init_db(DB_PATH)
+    conn = database.open_read_only(DB_PATH)
     vulns = database.get_vulnerabilities_since(conn, since, until)
     conn.close()
 
@@ -117,7 +139,7 @@ def timeseries_endpoint():
     until = request.params.get("until")
     package = request.params.get("package")
 
-    conn = database.init_db(DB_PATH)
+    conn = database.open_read_only(DB_PATH)
     if package:
         data = timeseries.get_timeseries_for_package(conn, package, since, until)
     else:
@@ -136,7 +158,7 @@ def tree_endpoint(scan_id: int):
     Returns:
         JSON list of dependency tree nodes.
     """
-    conn = database.init_db(DB_PATH)
+    conn = database.open_read_only(DB_PATH)
     tree = database.get_dependency_tree_for_scan(conn, scan_id)
     conn.close()
     return _json_response(tree)
@@ -153,10 +175,8 @@ def aggregation_endpoint(scan_id: int, package_name: str):
     Returns:
         JSON dict with max_severity, scan_count, latest_severity.
     """
-    conn = database.init_db(DB_PATH)
-    agg = timeseries.get_aggregated_severity(conn, scan_id, package_name)
-    conn.close()
-    return agg
+    with closing(database.open_read_only(DB_PATH)) as conn:
+        return _json_response(timeseries.get_aggregated_severity(conn, scan_id, package_name))
 
 
 @app.get("/health")
@@ -166,7 +186,7 @@ def health_endpoint():
     Returns:
         JSON health status.
     """
-    return {"status": "ok"}
+    return _json_response({"status": "ok"})
 
 
 def _days_param() -> int | None:
@@ -218,10 +238,20 @@ def _scan_detail(scan_id: int):
     return scan_detail_endpoint(scan_id, _days_param())
 
 
+@app.get("/api/targets")
+def _api_targets():
+    """JSON: every target this host has scanned, newest first.
+
+    This is what another host's page reads to list this machine's scans. It is a
+    plain SELECT, and the connection is opened read-only, so a peer can never
+    reach anything but the summary.
+    """
+    with closing(database.open_read_only(DB_PATH)) as conn:
+        return _json_response(database.list_targets(conn))
+
+
 def main():
     """Run the Bottle server."""
-    # Initialize database on startup
-    database.init_db(DB_PATH).close()
     host, port = os.environ.get("BIND_ADDRESS", "localhost:8080").split(":")
     run(app, host=host, port=int(port), debug=True)
 

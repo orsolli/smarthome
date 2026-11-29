@@ -5,6 +5,7 @@ import unittest
 from app.templates import (
     base_html,
     node_dom_id,
+    peers_html,
     sidebar_html,
     tree_html,
     window_url,
@@ -97,8 +98,46 @@ class TestSidebar(unittest.TestCase):
         html = sidebar_html(self.TARGETS, scan)
         self.assertIn("<code>/run/current-system</code>", html)
 
+    def test_the_targets_of_this_host_are_one_accordion(self):
+        html = sidebar_html(self.TARGETS)
+        self.assertIn('<details class="host" data-local="true" open>', html)
+        self.assertIn("<summary>This host</summary>", html)
+        self.assertEqual(html.count("</details>"), 1)
+
     def test_the_home_page_has_no_window_controls(self):
         self.assertNotIn("window-chips", sidebar_html(self.TARGETS))
+
+
+class TestPeersHtml(unittest.TestCase):
+    """The peer box: the browser fetches from the peer, so nothing about this
+    host's port or name is written into the page."""
+
+    def test_the_form_and_the_peer_list_exist(self):
+        html = peers_html()
+        self.assertIn('id="peer-form"', html)
+        self.assertIn('id="peer-input"', html)
+        self.assertIn('id="peer-list"', html)
+
+    def test_a_bare_host_name_reuses_the_port_of_the_page(self):
+        html = peers_html()
+        self.assertIn("location.protocol", html)
+        self.assertIn("location.port", html)
+        self.assertNotIn("8001", html)
+
+    def test_a_peer_that_names_its_own_port_is_not_doubled(self):
+        html = peers_html()
+        self.assertIn('if (value.indexOf(":") >= 0)', html)
+
+    def test_peers_and_open_state_are_kept_in_local_storage(self):
+        html = peers_html()
+        self.assertIn('"vuln-peers"', html)
+        self.assertIn('"vuln-peers-open"', html)
+
+    def test_a_peer_is_read_through_the_target_list_endpoint(self):
+        self.assertIn('fetch(origin + "/api/targets")', peers_html())
+
+    def test_a_peer_that_cannot_be_reached_says_so(self):
+        self.assertIn("Unreachable", peers_html())
 
 
 class TestTreeHtml(unittest.TestCase):

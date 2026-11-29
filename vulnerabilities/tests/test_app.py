@@ -670,6 +670,123 @@ class TestNodeIdsAreCssSafe(unittest.TestCase):
             os.unlink(db_path)
 
 
+class TestTargetsEndpointAndCORS(unittest.TestCase):
+    """Federation: /api/targets is what another host's page reads, and only an
+    origin named in FEDERATION_ORIGINS may read it."""
+
+    def setUp(self):
+        import core.database as database
+        from core.scanner import ScanPipeline
+
+        self.db_fd, self.db_path = tempfile.mkstemp(suffix=".db")
+        os.close(self.db_fd)
+        os.environ["DATABASE_PATH"] = self.db_path
+        conn = database.init_db(self.db_path)
+        self.system = database.insert_scan(
+            conn, "/run/current-system", timestamp="2024-11-15T00:00:00"
+        )
+        database.insert_scan(conn, "./result", timestamp="2024-11-20T00:00:00")
+        root = database.insert_dependency_node(
+            conn, self.system, "system", "/nix/store/abcdef-system.drv"
+        )
+        database.insert_dependency_node(
+            conn,
+            self.system,
+            "glibc",
+            "/nix/store/abcdef-glibc-2.40.drv",
+            parent_id=root,
+        )
+        database.insert_vulnerability_event(
+            conn, self.system, "glibc", "/nix/store/abcdef-glibc-2.40.drv", "HIGH"
+        )
+        conn.commit()
+        conn.close()
+
+        import app.app as app_module
+
+        self.app_module = app_module
+        app_module.DB_PATH = self.db_path
+        app_module.pipeline = ScanPipeline.default()
+        app_module.pipeline.storage = app_module.DatabaseStorage(self.db_path)
+
+        self._saved_origins = os.environ.get("FEDERATION_ORIGINS")
+        os.environ["FEDERATION_ORIGINS"] = "http://aggregator:8001"
+
+    def tearDown(self):
+        if self._saved_origins is None:
+            del os.environ["FEDERATION_ORIGINS"]
+        else:
+            os.environ["FEDERATION_ORIGINS"] = self._saved_origins
+        try:
+            os.close(self.db_fd)
+        except Exception:
+            pass
+        os.unlink(self.db_path)
+
+    def _get(self, path, origin=None):
+        from unittest.mock import Mock
+
+        environ = {
+            "REQUEST_METHOD": "GET",
+            "PATH_INFO": path,
+            "QUERY_STRING": "",
+            "wsgi.input": BytesIO(),
+            "wsgi.errors": None,
+        }
+        if origin:
+            environ["HTTP_ORIGIN"] = origin
+        start_response = Mock()
+        body = b"".join(self.app_module.app.wsgi(environ, start_response))
+        return start_response.call_args[0][0], body.decode(), dict(start_response.call_args[0][1])
+
+    def test_the_target_list_is_json_with_one_row_per_target(self):
+        status, body, headers = self._get("/api/targets")
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(headers.get("Content-Type"), "application/json")
+        targets = json.loads(body)
+        self.assertEqual([t["target"] for t in targets], ["./result", "/run/current-system"])
+        self.assertEqual(targets[1]["scan_count"], 1)
+        self.assertEqual(targets[1]["worst_severity"], "HIGH")
+        self.assertEqual(targets[1]["latest_scan_id"], self.system)
+
+    def test_a_named_origin_may_read_it(self):
+        status, body, headers = self._get(
+            "/api/targets", origin="http://aggregator:8001"
+        )
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(
+            headers.get("Access-Control-Allow-Origin"), "http://aggregator:8001"
+        )
+
+    def test_an_unnamed_origin_is_not_allowed(self):
+        status, body, headers = self._get("/api/targets", origin="http://elsewhere:8001")
+        self.assertEqual(status, "200 OK")
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
+
+    def test_the_allow_list_matches_the_origin_spelled_exactly(self):
+        # localhost and 127.0.0.1 are the same machine but different origins, so
+        # a peer page has to be listed in the form the browser actually sends.
+        status, body, headers = self._get("/api/targets", origin="http://localhost:8001")
+        self.assertEqual(status, "200 OK")
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
+
+    def test_a_page_served_from_this_host_needs_no_header(self):
+        status, body, headers = self._get("/")
+        self.assertEqual(status, "200 OK")
+        self.assertNotIn("Access-Control-Allow-Origin", headers)
+        self.assertIn('id="peer-input"', body)
+        self.assertIn('<details class="host" data-local="true" open>', body)
+
+    def test_serving_does_not_create_a_database_that_is_not_there(self):
+        missing = "/tmp/opencode/federation-no-db.db"
+        if os.path.exists(missing):
+            os.unlink(missing)
+        self.app_module.DB_PATH = missing
+        status, body, headers = self._get("/api/targets")
+        self.assertEqual(status, "200 OK")
+        self.assertEqual(json.loads(body), [])
+        self.assertFalse(os.path.exists(missing))
+
 if __name__ == "__main__":
     import sys
     sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))

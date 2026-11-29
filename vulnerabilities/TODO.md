@@ -348,3 +348,69 @@ drv path and the `nix copy` command instead of a bare "No derivation found for t
 - Coverage query: `len(t) > 1` for most nodes in `get_tree_subtree_timelines(conn, scan_id)`.
 - Known movers to eyeball: `ruby` (HIGH → CRITICAL → HIGH), `pipewire` (1.6.3 → 1.6.9 → 9.99.0), `cups` (HIGH 2.4.16 → MEDIUM 2.4.19), `wai-extra` (oscillating CRITICAL/LOW), `webkitgtk` (one bar across the 2.54.1/2.54.2 abi=4.1/abi=6.0 rebuilds).
 - Bars only fill after a *real* click on a node header: HTMX `node-expanded` is fired by `toggleNode`, and an `eval`-based fake expansion or a class toggle never triggers the `/api/bars/...` fetch.
+
+### Phase 8: Federation — one web UI, many hosts
+**Goal:** the aggregator host's landing page shows the targets of every machine on the LAN while
+each host keeps its own database. Nothing about another host's storage crosses the wire except
+what its public read endpoints already return.
+
+**Design decisions**
+
+1. **Pull, on demand.** The aggregator does not collect or mirror anyone's scans. The peer's own
+   web layer answers the query, so there is no aggregator database to keep in sync and no second
+   copy of the data to trust.
+2. **Peers are typed in the page, not in Nix config.** A small input on `/` takes a host or URL
+   (`peer-one` or `http://peer-one:8001`), and the list is stored in `localStorage`. No module
+   option, no rebuild to add a machine, and the aggregator server never learns about peers at all.
+3. **The browser makes the request.** With the peer list living in the page, it is the browser
+   that fetches from the peer, not the aggregator process. That is the cheapest possible
+   federation: the aggregator never touches another host's store. It also means every peer must
+   answer a cross-origin request.
+4. **Only the summary crosses.** The accordion shows each peer's targets (target, scan count,
+   first/last scan, worst severity). Drilling into a tree opens that host's own `/scan/<id>` —
+   deep views stay on the machine that owns the data.
+5. **One accordion per host**, open by default; open/closed state is remembered in
+   `localStorage` under the same key as the peer list.
+
+**What had to change** — all of it is done; what is left is the per-host wiring in the dotfiles.
+
+- [ ] `bindAddress` per host is `0.0.0.0:8001` instead of `127.0.0.1:8001`, and the firewall
+  limits 8001 to the LAN. `network.firewall.allowedTCPPorts` has no per-source form, so a subnet
+  restriction needs `network.firewall.extraCommands`, e.g. accept 8001 from the LAN subnet.
+- [x] CORS on the JSON endpoints. Bottle sends no `Access-Control-Allow-Origin` header, and it
+  has no `app.after` hook either (`add_hook("after_request", …)` is the only hook, and it is
+  called with one argument), so the header is set in `_json_response`, which every JSON endpoint
+  now goes through. It is gated by the `FEDERATION_ORIGINS` environment variable, fed by the
+  module option `services.smarthome.vulnerabilities.federationOrigins`.
+- [x] A JSON target list: `/api/targets`, one row per target, from the same query the landing
+  page runs.
+- [x] **The web layer is read-only.** `core.database.open_read_only()` opens
+  `file:<path>?mode=ro` and every GET endpoint uses it; a write raises
+  `sqlite3.OperationalError: attempt to write a readonly database`. A host that has never
+  scanned has no `.db`: the read returns an empty list from an in-memory schema instead of
+  creating a file. Schema migration stays the scan service's job, and `main()` no longer
+  initializes the database at startup.
+- [x] Frontend: a peers input, one `<details>` accordion per host, and an "Unreachable" line for
+  a peer that cannot be fetched. Nothing about this host's port is written into the page: a bare
+  host name is resolved against `location.protocol` and `location.port`, so the peer is assumed
+  to serve on the same port the page itself came from. The local accordion is labelled from
+  `location.host`, which is also why no `socket.gethostname()` is needed.
+
+**Open questions**
+- Do we want the peer's bars in the local page as well, or is a link to the peer's own view
+  enough? Cross-host bars would need `/api/bars` to be reachable cross-origin and its HTML to
+  carry absolute URLs.
+- Authentication: on the LAN, a shared token header is enough to keep the UI from being read by
+  anything else on the network. Not needed for the first cut — the firewall and the origin list
+  are the first two lines.
+
+**Tests**
+1. `/api/targets` returns one row per target with the same columns as `list_targets`. ✅
+2. `_json_response` sets `Access-Control-Allow-Origin` only for origins in `FEDERATION_ORIGINS`,
+   and not for an unrelated origin. ✅
+3. A read-only connection to a fixture database raises on a write, proving the web endpoints
+   cannot modify the store; a missing database reads as empty and is not created. ✅
+4. Two fixture hosts, two accordions: the accordion content is built by the browser from
+   `localStorage`, so a Python test can only assert the markup and the script exist (form ids,
+   the fetch of `/api/targets`, no hard-coded port). The end-to-end check is two servers on
+   different ports and a browser.
