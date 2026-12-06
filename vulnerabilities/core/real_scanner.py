@@ -72,9 +72,14 @@ class RealVulnerabilityScanner(VulnerabilityScannerInterface):
         vulnix_path = os.environ.get("VULNIX_PATH", "")
         if not vulnix_path:
             return []
-        # target may be a drv_path or an output_path; try output first
+        # `-C` makes vulnix examine the runtime closure of the target instead of
+        # the build-time requisites of its derivations. Without it, every compiler,
+        # bootstrap toolchain and source tarball a store path was built from is
+        # reported as vulnerable, even though the machine never runs it. Most of
+        # what the default mode finds on a NixOS system is of that kind. A build
+        # input is not a finding; what the system actually loads is.
         result = subprocess.run(
-            [vulnix_path, "-j", target],
+            [vulnix_path, "-j", "-C", target],
             capture_output=True,
             text=True,
             check=False,

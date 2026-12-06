@@ -1,5 +1,6 @@
 """Tests for the real, nix-backed pipeline stages."""
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -8,6 +9,7 @@ from core.real_scanner import (
     DerivationResolutionError,
     RealDependencyMapper,
     RealDerivationSource,
+    RealVulnerabilityScanner,
 )
 from core.scanner import ScanPipeline
 
@@ -108,6 +110,49 @@ class TestRealDependencyMapper(unittest.TestCase):
 
         self.assertIn("--extra-experimental-features", calls[0])
         self.assertEqual(calls[0][2], "nix-command flakes")
+
+
+class TestRealVulnerabilityScanner(unittest.TestCase):
+    def test_scan_runs_vulnix_on_the_runtime_closure(self):
+        """The target is scanned as a runtime closure, not as build requisites."""
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            return completed(0, "[]")
+
+        with patch("core.real_scanner.subprocess.run", side_effect=fake_run), \
+                patch.dict(os.environ, {"VULNIX_PATH": "/nix/store/vulnix"}, clear=True):
+            RealVulnerabilityScanner().scan_vulnerabilities(DRV_PATH)
+
+        self.assertEqual(calls[0], ["/nix/store/vulnix", "-j", "-C", DRV_PATH])
+
+    def test_scan_returns_no_hits_without_a_vulnix_binary(self):
+        """No VULNIX_PATH means no scanner, and no vulnerabilities."""
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(RealVulnerabilityScanner().scan_vulnerabilities(DRV_PATH), [])
+
+    def test_scan_returns_the_vulnix_records(self):
+        """The JSON array vulnix prints becomes the list of findings."""
+        vulnix_output = (
+            '[{"name": "pkg-9.99.0", "pname": "pkg", "version": "9.99.0", '
+            '"derivation": "/nix/store/vulndrv000000000000000000000000000000-pkg-9.99.0.drv", '
+            '"affected_by": ["CVE-2024-1234"], '
+            '"cvssv3_basescore": {"CVE-2024-1234": 7.2}}]'
+        )
+
+        with patch("core.real_scanner.subprocess.run", return_value=completed(0, vulnix_output)), \
+                patch.dict(os.environ, {"VULNIX_PATH": "/nix/store/vulnix"}, clear=True):
+            result = RealVulnerabilityScanner().scan_vulnerabilities(DRV_PATH)
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["pname"], "pkg")
+
+    def test_scan_returns_no_hits_on_unparsable_output(self):
+        """A vulnix invocation that prints nothing yields no findings."""
+        with patch("core.real_scanner.subprocess.run", return_value=completed(1, "")), \
+                patch.dict(os.environ, {"VULNIX_PATH": "/nix/store/vulnix"}, clear=True):
+            self.assertEqual(RealVulnerabilityScanner().scan_vulnerabilities(DRV_PATH), [])
 
 
 class TestScanPipelineDerivationError(unittest.TestCase):
